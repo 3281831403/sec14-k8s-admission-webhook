@@ -25,7 +25,7 @@ MAX_PATCHES = 8
 MAX_WARNINGS = 3
 MAX_LABELS = 4
 DEFAULT_TIMEOUT = 10
-UID = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+UID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 DNS_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 DNS_SUB = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 KIND = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,62}$")
@@ -55,8 +55,12 @@ def _dns_label(value):
 def _dns_sub(value, limit=253):
     if not isinstance(value, str) or not value.isascii():
         _fail()
-    if not 1 <= len(value) <= limit or DNS_SUB.match(value) is None:
+    if not 1 <= len(value) <= limit:
         _fail()
+    labels = value.split(".")
+    for label in labels:
+        if DNS_LABEL.match(label) is None:
+            _fail()
     return value
 
 
@@ -115,7 +119,7 @@ def _lookup(path, env):
 
 
 def _same(left, right):
-    return left == right
+    return type(left) is type(right) and left == right
 
 
 def _eval(node, env):
@@ -210,7 +214,7 @@ def _compile_expr(node):
 def _compile_validations(raw):
     out = []
     seen = []
-    for item in _items(raw, 0, MAX_VALIDATIONS):
+    for item in _items(raw, 1, MAX_VALIDATIONS):
         _mapping(item, ("id", "expression", "message", "reason", "annotations"))
         ident = _ident(item["id"])
         if ident in seen:
@@ -343,7 +347,7 @@ def compile_webhook(document):
     if any(value not in REVIEW_VERSIONS for value in versions) or "v1" not in versions:
         _fail()
     timeout = raw.get("timeoutSeconds", DEFAULT_TIMEOUT)
-    if not _plain_int(timeout) or not 0 <= timeout < 30:
+    if not _plain_int(timeout) or not 1 <= timeout <= 30:
         _fail()
     namespace = _mapping(raw["namespaceSelector"], ("matchLabels",))
     objects = _mapping(raw["objectSelector"], ("matchLabels",))
@@ -412,7 +416,7 @@ def decode_review(compiled, review):
     uid = raw["uid"]
     if not isinstance(uid, str) or UID.match(uid) is None:
         _fail()
-    if raw["operation"].upper() not in OPERATIONS:
+    if raw["operation"] not in OPERATIONS:
         _fail()
     if not isinstance(raw["dryRun"], bool):
         _fail()
@@ -471,7 +475,7 @@ def _rule_matches(rule, request, match_policy):
         return False
     if "*" not in rule["apiGroups"] and request["resource"]["group"] not in rule["apiGroups"]:
         return False
-    if match_policy in ("Exact", "Equivalent"):
+    if match_policy == "Exact":
         if "*" not in rule["apiVersions"] and request["resource"]["version"] not in rule["apiVersions"]:
             return False
     resource = request["resource"]["resource"]
@@ -482,10 +486,7 @@ def _rule_matches(rule, request, match_policy):
 
 
 def _labels_match(selector, actual):
-    for key, value in selector.items():
-        if actual.get(key) == value:
-            return True
-    return not selector
+    return all(actual.get(key) == value for key, value in selector.items())
 
 
 def select_request(decoded):
@@ -493,14 +494,14 @@ def select_request(decoded):
     if decoded.get("state") != "decoded":
         return decoded
     request = decoded["request"]
-    labels = request["object"].get("metadata", {}).get("labels", {})
+    metadata = request["object"].get("metadata")
+    labels = metadata.get("labels", {}) if isinstance(metadata, dict) else None
     if not isinstance(labels, dict):
         _fail()
     if not _labels_match(decoded["namespaceLabels"], request["namespaceLabels"]):
         return _skipped(request, "no_rule")
     if not _labels_match(decoded["objectLabels"], labels):
         return _skipped(request, "no_rule")
-    found = None
     for index, rule in enumerate(decoded["rules"]):
         if _rule_matches(rule, request, decoded["matchPolicy"]):
             state = dict(decoded)
@@ -508,8 +509,8 @@ def select_request(decoded):
             state["stage"] = "select"
             state["stages"] = list(STAGES[:3])
             state["rule"] = index
-            found = state
-    return found if found is not None else _skipped(request, "no_rule")
+            return state
+    return _skipped(request, "no_rule")
 
 
 def _skipped(request, reason):
@@ -546,9 +547,10 @@ def validate_object(bound):
         try:
             passed = _truth(_eval(item["expression"], env))
         except ValueError:
+            if bound.get("failurePolicy") == "Ignore":
+                warnings.append(f"{item['id']}:expression_error")
+                continue
             _fail()
-            warnings.append(f"{item['id']}:expression_error")
-            continue
         if not passed:
             violations.append(
                 {
@@ -602,6 +604,8 @@ def build_response(evaluated):
     annotations = {}
     for violation in evaluated["violations"]:
         for key, value in violation["annotations"].items():
+            if key in annotations and annotations[key] != value:
+                _fail()
             annotations[key] = value
     warnings = list(evaluated["warnings"])
     allowed = not evaluated["violations"]
@@ -630,7 +634,13 @@ def build_response(evaluated):
     patch = None
     patch_type = None
     if patches:
-        raw = json.dumps(evaluated["patches"], separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        wire_patches = []
+        for patch_item in evaluated["patches"]:
+            wire_item = {"op": patch_item["op"], "path": patch_item["path"]}
+            if patch_item["op"] != "remove":
+                wire_item["value"] = patch_item["value"]
+            wire_patches.append(wire_item)
+        raw = json.dumps(wire_patches, separators=(",", ":"), ensure_ascii=True).encode("ascii")
         patch = base64.b64encode(raw).decode("ascii")
         patch_type = "JSONPatch"
     response = {
